@@ -897,83 +897,160 @@ function renderDashboard(){
   _autoExpandSections(todayList.length, weekList.length, overdueList.length);
 }
 
+// ═══════════════════════════════════════════════════════
+//  LIVE DUE EVALUATION (as of TODAY, Manila time)
+//  Cached sync data was computed on the server at sync time. A phone used
+//  offline can be hours or days behind, so everything that depends on the
+//  date (is this due still upcoming? is a late charge in effect?) is
+//  re-evaluated here from the amounts that never change with the date.
+// ═══════════════════════════════════════════════════════
+function _todayStr(){ return new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Manila'}); }
+function _dInt(s){
+  const m = String(s||'').match(/(\d{4})-(\d{2})-(\d{2})/);
+  return m ? parseInt(m[1]+m[2]+m[3],10) : 0;
+}
+function _daysBetween(fromStr, toStr){
+  const a = Date.parse(String(fromStr).slice(0,10)+'T00:00:00Z');
+  const b = Date.parse(String(toStr).slice(0,10)+'T00:00:00Z');
+  return Math.round((b-a)/86400000);
+}
+
+function _liveRow(d, todayInt){
+  const dueDate   = String(d.dueDate||d.Due_Date||'').slice(0,10);
+  const dueInt    = _dInt(dueDate);
+  const intDue    = Number(d.intDue||d.Interest_Due||0);
+  const penMax    = Number(d.penMax||d.Penalty_Due||0);
+  const intPaid   = Number(d.intPaid||0);
+  const penPaid   = Number(d.penPaid||0);
+  const intOwed   = _round(Math.max(0, intDue-intPaid));
+  const upcoming  = dueInt > todayInt;                    // due date still ahead
+  const dueToday  = dueInt > 0 && dueInt === todayInt;
+  const duePassed = dueInt > 0 && dueInt < todayInt;
+  // paidOnTime is sent by the server; very old cached data won't have it yet
+  const paidOnTime = d.paidOnTime===undefined ? null : d.paidOnTime===true;
+
+  // Late charge actually in effect right now
+  let penCharged = 0;
+  if(duePassed) penCharged = paidOnTime===null ? Number(d.penCharged||0) : (paidOnTime ? 0 : penMax);
+  const penOwed  = _round(Math.max(0, penCharged-penPaid));
+
+  // Late charge that WILL apply if the due is still unpaid after its date
+  const penPending = (upcoming||dueToday) ? (paidOnTime===true || intOwed<=0 ? 0 : penMax) : 0;
+
+  const totalOwed = _round(intOwed + penOwed);
+  const totalDue  = _round(intDue + penCharged);
+  const totalPaid = _round(intPaid + penPaid);
+  let status;
+  if(upcoming)                                         status = intOwed<=0 ? 'Paid' : intPaid>0 ? 'Partial' : 'Upcoming';
+  else if(totalPaid>=totalDue && totalDue>0)           status = 'Paid';
+  else if(totalPaid>0)                                 status = 'Partial';
+  else                                                 status = 'Unpaid';
+
+  return {
+    monthYear: d.monthYear||d.Month_Year||'', dueDate, dueInt,
+    principal: Number(d.principal||d.Principal_Snapshot||0),
+    intDue, penMax, intPaid, penPaid, intOwed, penCharged, penOwed, penPending,
+    totalOwed, totalDue, totalPaid, status,
+    upcoming, dueToday, duePassed, paidOnTime,
+    settled: intOwed<=0 && penOwed<=0,
+    prepaid: upcoming && intOwed<=0,
+  };
+}
+
+function _liveDues(borrowerId){
+  const todayInt = _dInt(_todayStr());
+  return (DB.dues_by_borrower[borrowerId]||[])
+    .map(d=>_liveRow(d,todayInt))
+    .sort((a,z)=>a.dueDate.localeCompare(z.dueDate)||String(a.monthYear).localeCompare(String(z.monthYear)));
+}
+
+// Balance as of today — only rows whose due date is today or earlier count
+function _liveTotals(b){
+  const rows = _liveDues(b.Borrower_ID).filter(r=>!r.upcoming);
+  const principal = Number(b.principal_balance||0);
+  const interest  = _round(rows.reduce((s,r)=>s+r.intOwed,0));
+  const penalty   = _round(rows.reduce((s,r)=>s+r.penOwed,0));
+  return { principal, interest, penalty, total:_round(principal+interest+penalty) };
+}
+
 // Compact collection card for Due Today / Due This Week sections
 function _collectionCardHTML(b, mode){
-  const dues       = DB.dues_by_borrower[b.Borrower_ID]||[];
-  const activeDues = dues.filter(d=>String(d.rowType||d.Row_Type||'Active').trim()!=='Projected');
-
-  // Today's month YYYY-MM
-  const now   = new Date();
-  const todayMY = now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0');
-  const todayDay = now.getDate();
+  const todayStr = _todayStr();
+  const todayInt = _dInt(todayStr);
+  const rows     = _liveDues(b.Borrower_ID);
   const r        = Number(b.Ref_Due_Date);
 
-  // Split dues into: today's month vs prior months
-  const todayDue   = activeDues.find(d=>(d.monthYear||d.Month_Year||'')===todayMY);
-  const priorUnpaid= activeDues.filter(d=>{
-    const my=d.monthYear||d.Month_Year||'';
-    return my<todayMY && (d.status||d.Status)!=='Paid';
-  });
-
-  // Today's interest = the SCHEDULED interest for this month (intDue), not int_owed
-  // int_owed is 0 for a current-month row that hasn't been paid yet but isn't past due
-  // We want to show what the borrower SHOULD pay today
-  const todayIntDue = todayDue ? Number(todayDue.intDue||todayDue.Interest_Due||0) : 0;
-  const todayIntOwd = todayDue ? Number(todayDue.int_owed!=null?todayDue.int_owed:todayIntDue) : 0;
-  const todayInt    = todayDue ? todayIntDue : 0; // always show scheduled interest for today
-  const todayPenMax = todayDue ? Number(todayDue.penMax||todayDue.Penalty_Due||0) : 0;
-
-  // Prior arrears
-  const priorInt = priorUnpaid.reduce((s,d)=>s+Number(d.int_owed||0),0);
-  const priorPen = priorUnpaid.reduce((s,d)=>s+Number(d.pen_owed||0),0);
-
-  // What to collect TODAY (on time) = today's interest + prior arrears
-  const collectNow = _r(todayInt + priorInt + priorPen);
-  // What if paid LATE = collectNow + today's penalty
-  const collectLate= _r(collectNow + todayPenMax);
-
-  let daysAway = r - todayDay; if(daysAway<0) daysAway+=31;
-  const accentColor = mode==='today' ? 'var(--accent)' : 'var(--yellow)';
+  // Arrears = earlier dues that are still unsettled
+  const arrears  = rows.filter(x=>x.duePassed && !x.settled);
+  const arrInt   = _round(arrears.reduce((s,x)=>s+x.intOwed,0));
+  const arrPen   = _round(arrears.reduce((s,x)=>s+x.penOwed,0));
+  const arrTotal = _round(arrInt+arrPen);
 
   if(mode==='today'){
-    return `<div class="card" style="border-left:4px solid ${accentColor};cursor:pointer;padding:10px 12px;margin-bottom:8px" onclick="openProfile('${b.Borrower_ID}')">
+    const row     = rows.find(x=>x.dueToday);
+    const settled = !!row && row.settled;               // paid (in advance or today)
+    const todayInt_ = row ? row.intOwed : 0;            // what is STILL to collect for today's due
+    const payNow  = _round(todayInt_ + arrTotal);
+    const payLate = _round(payNow + (row ? row.penPending : 0));
+    const accent  = settled && arrTotal<=0 ? 'var(--green)' : 'var(--accent)';
+
+    return `<div class="card" style="border-left:4px solid ${accent};cursor:pointer;padding:10px 12px;margin-bottom:8px" onclick="openProfile('${b.Borrower_ID}')">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
         <div style="flex:1;min-width:0">
           <div style="font-weight:700;font-size:.95rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${b.Full_Name}</div>
           <div style="font-size:.63rem;font-family:var(--mono);color:var(--text3);margin-top:2px">Due today · ${_ord(r)} of month</div>
-          ${priorUnpaid.length>0?`<div style="font-size:.63rem;color:var(--red);margin-top:2px">⚠ ${priorUnpaid.length} prior month${priorUnpaid.length>1?'s':''} unpaid</div>`:''}
+          ${arrears.length>0?`<div style="font-size:.63rem;color:var(--red);margin-top:2px">⚠ ${arrears.length} prior month${arrears.length>1?'s':''} unpaid</div>`:''}
         </div>
         <div style="text-align:right;flex-shrink:0">
           <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3)">Pay today</div>
-          <div style="font-family:var(--mono);font-weight:700;font-size:1rem;color:var(--accent);font-variant-numeric:tabular-nums">${fmt(collectNow)}</div>
+          <div style="font-family:var(--mono);font-weight:700;font-size:1rem;color:${accent};font-variant-numeric:tabular-nums">${fmt(payNow)}</div>
         </div>
       </div>
+      ${settled ? `
+      <div style="display:grid;grid-template-columns:${arrTotal>0?'1fr 1fr':'1fr'};gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+        <div style="background:rgba(0,217,126,.08);border-radius:6px;padding:6px 8px">
+          <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase">Today's Interest</div>
+          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--green);font-variant-numeric:tabular-nums;margin-top:1px">✓ Paid · ${fmt(row.intDue)}</div>
+        </div>
+        ${arrTotal>0?`<div style="background:rgba(255,77,109,.06);border-radius:6px;padding:6px 8px">
+          <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase">Arrears</div>
+          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--red);font-variant-numeric:tabular-nums;margin-top:1px">${fmt(arrTotal)}</div>
+        </div>`:''}
+      </div>` : `
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
         <div style="background:rgba(255,194,51,.08);border-radius:6px;padding:6px 8px">
           <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase">Today's Interest</div>
-          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--yellow);font-variant-numeric:tabular-nums;margin-top:1px">${fmt(todayInt)}</div>
-          ${priorInt>0?`<div style="font-size:.58rem;font-family:var(--mono);color:var(--text3)">+${fmt(priorInt)} arrears</div>`:''}
+          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--yellow);font-variant-numeric:tabular-nums;margin-top:1px">${fmt(todayInt_)}</div>
+          ${arrTotal>0?`<div style="font-size:.58rem;font-family:var(--mono);color:var(--text3)">+${fmt(arrTotal)} arrears</div>`:''}
         </div>
         <div style="background:rgba(255,77,109,.06);border-radius:6px;padding:6px 8px">
           <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase">If Paid Late</div>
-          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--red);font-variant-numeric:tabular-nums;margin-top:1px">${fmt(collectLate)}</div>
-          ${todayPenMax>0?`<div style="font-size:.58rem;font-family:var(--mono);color:var(--red)">+${fmt(todayPenMax)} penalty</div>`:''}
+          <div style="font-family:var(--mono);font-size:.82rem;font-weight:700;color:var(--red);font-variant-numeric:tabular-nums;margin-top:1px">${fmt(payLate)}</div>
+          ${row&&row.penPending>0?`<div style="font-size:.58rem;font-family:var(--mono);color:var(--red)">+${fmt(row.penPending)} penalty</div>`:''}
         </div>
-      </div>
+      </div>`}
     </div>`;
   }
 
-  // Week mode — simpler card
-  return `<div class="card" style="border-left:4px solid ${accentColor};cursor:pointer;padding:10px 12px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center" onclick="openProfile('${b.Borrower_ID}')">
+  // ── WEEK MODE: the upcoming due (first due date still ahead) ──
+  const up       = rows.find(x=>x.dueInt>todayInt);
+  const daysAway = up ? _daysBetween(todayStr, up.dueDate)
+                      : (()=>{ let d=r-new Date().getDate(); if(d<0)d+=31; return d; })();
+  const prepaid  = !!up && up.settled;
+  const expected = _round((up?up.intOwed:0) + arrTotal);
+  const accent   = prepaid && arrTotal<=0 ? 'var(--green)' : 'var(--yellow)';
+
+  return `<div class="card" style="border-left:4px solid ${accent};cursor:pointer;padding:10px 12px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center" onclick="openProfile('${b.Borrower_ID}')">
     <div style="flex:1;min-width:0">
       <div style="font-weight:700;font-size:.95rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${b.Full_Name}</div>
       <div style="font-size:.63rem;font-family:var(--mono);color:var(--text3);margin-top:2px">Due in ${daysAway} day${daysAway===1?'':'s'} · ${_ord(r)} of month</div>
-      ${priorUnpaid.length>0?`<div style="font-size:.63rem;color:var(--red);margin-top:2px">⚠ ${priorUnpaid.length} prior unpaid</div>`:''}
+      ${prepaid?`<div style="font-size:.63rem;color:var(--green);margin-top:2px">✓ Paid in advance</div>`:''}
+      ${arrears.length>0?`<div style="font-size:.63rem;color:var(--red);margin-top:2px">⚠ ${arrears.length} prior unpaid</div>`:''}
     </div>
     <div style="text-align:right;flex-shrink:0;margin-left:12px">
-      <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3)">Expected</div>
-      <div style="font-family:var(--mono);font-weight:700;font-size:.95rem;color:${accentColor};font-variant-numeric:tabular-nums">${fmt(Number(todayDue?todayDue.intDue||0:0)+priorInt+priorPen)}</div>
-      ${priorPen>0?`<div style="font-size:.6rem;font-family:var(--mono);color:var(--red)">incl. ${fmt(priorPen)} penalty</div>`:''}
+      <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3)">${expected>0?'Expected':'To collect'}</div>
+      <div style="font-family:var(--mono);font-weight:700;font-size:.95rem;color:${accent};font-variant-numeric:tabular-nums">${expected>0?fmt(expected):'✓ Settled'}</div>
+      ${arrPen>0?`<div style="font-size:.6rem;font-family:var(--mono);color:var(--red)">incl. ${fmt(arrPen)} penalty</div>`:''}
     </div>
   </div>`;
 }
@@ -1149,9 +1226,9 @@ function openProfile(borrowerId){
       const intPaid    = _round(intDue      - intOwed);
       const penPaid    = _round(penCharged  - penOwed);
       const totalOwed  = Number(d.total_owed!= null ? d.total_owed : _round(intOwed + Math.max(0,penOwed)));
-      const dStatus2   = isProjected ? 'Projected' : (d.status||d.Status||'Unpaid');
+      const dStatus2   = isProjected ? (d.prepaid ? 'Paid' : 'Projected') : (d.status||d.Status||'Unpaid');
       const penNote    = d.penNote || (penCharged > 0 ? '⚡ Penalty: interest unpaid' : '');
-      const barColor   = isProjected        ? 'var(--purple)'
+      const barColor   = isProjected        ? (d.prepaid ? 'var(--green)' : 'var(--purple)')
                        : dStatus2==='Paid'   ? 'var(--green)'
                        : dStatus2==='Partial'? 'var(--yellow)'
                        : penOwed > 0         ? 'var(--red)'
@@ -1165,7 +1242,9 @@ function openProfile(borrowerId){
               <div style="font-family:var(--mono);font-size:.82rem;font-weight:700">${fmtMonth(d.monthYear||d.Month_Year)}</div>
               <div style="font-size:.62rem;color:var(--text3);margin-top:1px">Due: ${fmtDate(d.dueDate||d.Due_Date||'')} · Principal: ${fmt(Number(d.principal||d.Principal_Snapshot||0))}</div>
               ${!isProjected&&penCharged>0?`<div style="font-size:.6rem;color:${penOwed>0?'var(--red)':'var(--text3)'};margin-top:1px;font-family:var(--mono)">${penNote}</div>`:''}
-              ${isProjected?'<div style="font-size:.6rem;color:var(--purple);margin-top:1px;font-family:var(--mono)">📅 Projected — not yet due</div>':''}
+              ${isProjected?(d.prepaid
+              ? '<div style="font-size:.6rem;color:var(--green);margin-top:1px;font-family:var(--mono)">✓ Paid in advance — settled until due date</div>'
+              : '<div style="font-size:.6rem;color:var(--purple);margin-top:1px;font-family:var(--mono)">📅 Projected — not yet due</div>'):''}
             </div>
           </div>
           <span class="due-status ${dStatus2}">${dStatus2}</span>
@@ -1174,7 +1253,7 @@ function openProfile(borrowerId){
           <div style="text-align:center;padding:4px 0">
             <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase;letter-spacing:.06em">Interest</div>
             <div style="font-family:var(--mono);font-size:.78rem;font-weight:700;color:var(--yellow);margin-top:2px">${fmt(intDue)}</div>
-            ${!isProjected&&intPaid>0?`<div style="font-size:.6rem;font-family:var(--mono);color:var(--green);margin-top:1px">paid ${fmt(intPaid)}</div>`:''}
+            ${(!isProjected||d.prepaid||intPaid>0)&&intPaid>0?`<div style="font-size:.6rem;font-family:var(--mono);color:var(--green);margin-top:1px">paid ${fmt(intPaid)}</div>`:''}
             ${!isProjected?(intOwed>0?`<div style="font-size:.6rem;font-family:var(--mono);color:var(--red);margin-top:1px">owes ${fmt(intOwed)}</div>`:'<div style="font-size:.6rem;font-family:var(--mono);color:var(--green);margin-top:1px">✓ cleared</div>'):''}
           </div>
           <div style="text-align:center;padding:4px 0;border-left:1px solid var(--border)">
@@ -1185,8 +1264,8 @@ function openProfile(borrowerId){
           </div>
           <div style="text-align:center;padding:4px 0;border-left:1px solid var(--border)">
             <div style="font-size:.58rem;font-family:var(--mono);color:var(--text3);text-transform:uppercase;letter-spacing:.06em">${isProjected?'Expected':'Still to Pay'}</div>
-            <div style="font-family:var(--mono);font-size:.78rem;font-weight:700;color:${isProjected?'var(--purple)':totalOwed>0?'var(--accent)':'var(--green)'};margin-top:2px">
-              ${isProjected?fmt(_round(intDue+penCharged)):totalOwed>0?fmt(totalOwed):'✓ Paid'}
+            <div style="font-family:var(--mono);font-size:.78rem;font-weight:700;color:${isProjected?(d.prepaid?'var(--green)':'var(--purple)'):totalOwed>0?'var(--accent)':'var(--green)'};margin-top:2px">
+              ${isProjected?(d.prepaid?'✓ Paid':fmt(_round(intOwed+penCharged))):totalOwed>0?fmt(totalOwed):'✓ Paid'}
             </div>
           </div>
         </div>
@@ -1785,60 +1864,44 @@ function printSummary(){
   const p = n=>'₱'+Number(n||0).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2});
   const now = new Date().toLocaleDateString('en-PH',{year:'numeric',month:'long',day:'numeric'});
 
-  const allDuesRaw = (DB.dues_by_borrower[currentBorrowerId]||[])
-    .sort((a,z)=>(a.monthYear||a.Month_Year||'').localeCompare(z.monthYear||z.Month_Year||''));
-  const allDues = allDuesRaw.filter(d=>String(d.rowType||d.Row_Type||'Active').trim()!=='Projected');
-  const projDues= allDuesRaw.filter(d=>String(d.rowType||d.Row_Type||'').trim()==='Projected');
-  const nextDue = projDues.length ? projDues[0] : null;
+  // All figures are evaluated as of TODAY (see _liveRow) so a phone that
+  // last synced yesterday still prints the correct due-date amounts.
+  const todayInt  = _dInt(_todayStr());
+  const live      = _liveDues(currentBorrowerId);
+  const allDues   = live.filter(r=>!r.upcoming);                 // due today or earlier
+  const todayRow  = live.find(r=>r.dueToday) || null;
+  // The "current" due stays on display (settled or not) until its date has passed
+  const nextDue   = live.find(r=>r.dueInt>=todayInt) || null;
+  const _isDueToday = !!todayRow;
+  const pastDueCt   = allDues.filter(r=>r.duePassed && !r.settled).length;
 
   const txns = (DB.transactions||[])
     .filter(t=>t.Borrower_ID===currentBorrowerId)
     .sort((a,z)=>(a.Timestamp||'').localeCompare(z.Timestamp||''));
 
-  const principal = Number(b.principal_balance  ||0);
-  const interest  = Number(b.total_interest_due ||0);
-  const penalty   = Number(b.total_penalty_due  ||0);
-  const total     = Math.round((principal+interest+penalty)*100)/100;
+  // Balance comes straight from the live rows — today's interest is already
+  // inside "interest" when it is due, so nothing is ever added on top of it.
+  const T         = _liveTotals(b);
+  const principal = T.principal;
+  const interest  = T.interest;
+  const penalty   = T.penalty;
+  const total     = T.total;
 
-  // Today's due month
-  const _now      = new Date();
-  const _todayMY  = _now.getFullYear()+'-'+String(_now.getMonth()+1).padStart(2,'0');
-  const _todayDay = _now.getDate();
-  const _isDueToday = Number(b.Ref_Due_Date)===_todayDay;
-  const _todayDue = allDuesRaw.find(d=>(d.monthYear||d.Month_Year||'')===_todayMY);
-  const _todayInt = _todayDue ? Number(_todayDue.intDue||_todayDue.Interest_Due||0) : 0;
-  const _todayPen = _todayDue ? Number(_todayDue.penMax||_todayDue.Penalty_Due||0)  : 0;
-  const _priorUnpaid  = allDues.filter(d=>(d.monthYear||d.Month_Year||'')<_todayMY&&(d.status||d.Status)!=='Paid');
-  const _priorIntBal  = _priorUnpaid.reduce((s,d)=>s+Number(d.int_owed||0),0);
-  const _priorPenBal  = _priorUnpaid.reduce((s,d)=>s+Number(d.pen_owed||0),0);
-  const _payNow       = Math.round((_todayInt+_priorIntBal+_priorPenBal)*100)/100;
-  const _payLate      = Math.round((_payNow+_todayPen)*100)/100;
-
-  const unpaidMonths = allDues.filter(d=>(d.status||d.Status)!=='Paid');
-
-  // Payment schedule rows
-  const schedRows = allDues.map(d=>{
-    const status   = String(d.status||d.Status||'Unpaid');
-    const intChg   = Number(d.intDue||d.Interest_Due||0);
-    const lateChg  = Number(d.penCharged!=null?d.penCharged:(d.penMax||d.Penalty_Due||0));
-    const intPaid  = Number(d.intPaid||0);
-    const latePaid = Number(d.penPaid||0);
-    const intBal   = Number(d.int_owed!=null?d.int_owed:Math.max(0,intChg-intPaid));
-    const lateBal  = Number(d.pen_owed!=null?d.pen_owed:Math.max(0,lateChg-latePaid));
-    const totalBal = Math.round((intBal+lateBal)*100)/100;
-    const lbl      = status==='Paid'?'PAID':status==='Partial'?'PARTIAL':'PAST DUE';
-    const rowBg    = status==='Paid'?'#f4fef7':status==='Partial'?'#fff8e6':'#fff0f0';
-    const stBg     = status==='Paid'?'#d4edda':status==='Partial'?'#fff3cd':'#f8d7da';
-    const stFg     = status==='Paid'?'#155724':status==='Partial'?'#7d4700':'#721c24';
+  // Payment schedule rows (due today or earlier)
+  const schedRows = allDues.map(r=>{
+    const lbl   = r.settled ? 'PAID' : r.totalPaid>0 ? 'PARTIAL' : r.dueToday ? 'DUE TODAY' : 'PAST DUE';
+    const rowBg = r.settled ? '#f4fef7' : r.totalPaid>0 ? '#fff8e6' : r.dueToday ? '#eef5ff' : '#fff0f0';
+    const stBg  = r.settled ? '#d4edda' : r.totalPaid>0 ? '#fff3cd' : r.dueToday ? '#cfe2ff' : '#f8d7da';
+    const stFg  = r.settled ? '#155724' : r.totalPaid>0 ? '#7d4700' : r.dueToday ? '#084298' : '#721c24';
     return `<tr style="background:${rowBg}">
-      <td style="padding:4px 6px;font-weight:600">${fmtMonth(d.monthYear||d.Month_Year||'')}</td>
-      <td style="padding:4px 6px">${fmtDate(d.dueDate||d.Due_Date||'')}</td>
-      <td style="padding:4px 6px;text-align:right">${p(intChg)}</td>
-      <td style="padding:4px 6px;text-align:right;color:${lateChg>0?'#b91c1c':'#999'}">${lateChg>0?p(lateChg):'—'}</td>
-      <td style="padding:4px 6px;text-align:right;font-weight:600">${p(intChg+lateChg)}</td>
-      <td style="padding:4px 6px;text-align:right;color:#155724">${intPaid>0?p(intPaid):'—'}</td>
-      <td style="padding:4px 6px;text-align:right;color:${latePaid>0?'#155724':'#999'}">${latePaid>0?p(latePaid):'—'}</td>
-      <td style="padding:4px 6px;text-align:right;font-weight:${totalBal>0?'700':'400'};color:${totalBal>0?'#b91c1c':'#155724'}">${totalBal>0?p(totalBal):'—'}</td>
+      <td style="padding:4px 6px;font-weight:600">${fmtMonth(r.monthYear)}</td>
+      <td style="padding:4px 6px">${fmtDate(r.dueDate)}</td>
+      <td style="padding:4px 6px;text-align:right">${p(r.intDue)}</td>
+      <td style="padding:4px 6px;text-align:right;color:${r.penCharged>0?'#b91c1c':'#999'}">${r.penCharged>0?p(r.penCharged):'—'}</td>
+      <td style="padding:4px 6px;text-align:right;font-weight:600">${p(r.intDue+r.penCharged)}</td>
+      <td style="padding:4px 6px;text-align:right;color:#155724">${r.intPaid>0?p(r.intPaid):'—'}</td>
+      <td style="padding:4px 6px;text-align:right;color:${r.penPaid>0?'#155724':'#999'}">${r.penPaid>0?p(r.penPaid):'—'}</td>
+      <td style="padding:4px 6px;text-align:right;font-weight:${r.totalOwed>0?'700':'400'};color:${r.totalOwed>0?'#b91c1c':'#155724'}">${r.totalOwed>0?p(r.totalOwed):'—'}</td>
       <td style="padding:4px 6px;text-align:center"><span style="background:${stBg};color:${stFg};padding:1px 6px;border-radius:3px;font-size:.67rem;font-weight:700">${lbl}</span></td>
     </tr>`;
   }).join('');
@@ -1875,10 +1938,11 @@ function printSummary(){
       <div style="font-size:.65rem;font-weight:700;color:#1a3a6c;text-transform:uppercase;letter-spacing:.07em;margin-bottom:5px">Account Holder</div>
       <div style="font-size:1rem;font-weight:700;color:#1a3a6c">${b.Full_Name}</div>
       <div style="font-size:.76rem;color:#555;margin-top:3px">Payment due every <b>${_ord(b.Ref_Due_Date||1)}</b> of the month</div>
-      <div style="font-size:.74rem;font-weight:600;margin-top:4px;color:${unpaidMonths.length>0?'#721c24':'#155724'}">
-        ${unpaidMonths.length>0?`⚠ ${unpaidMonths.length} month${unpaidMonths.length>1?'s':''} past due`:'✓ Account current — no past due'}
+      <div style="font-size:.74rem;font-weight:600;margin-top:4px;color:${pastDueCt>0?'#721c24':_isDueToday&&!todayRow.settled?'#084298':'#155724'}">
+        ${pastDueCt>0 ? `⚠ ${pastDueCt} month${pastDueCt>1?'s':''} past due`
+          : _isDueToday&&!todayRow.settled ? '📅 Payment due today'
+          : '✓ Account current — no past due'}
       </div>
-      ${_isDueToday?`<div style="font-size:.72rem;font-weight:600;color:#0d47a1;margin-top:4px">📅 Payment due today</div>`:''}
     </div>
     <div style="background:#fffde7;border:1px solid #e0c040;border-radius:6px;padding:10px 12px">
       <div style="font-size:.65rem;font-weight:700;color:#7d4700;text-transform:uppercase;letter-spacing:.07em;margin-bottom:5px">Outstanding Balance</div>
@@ -1887,30 +1951,21 @@ function printSummary(){
         <tr>
           <td style="color:#e65100;padding:2px 0">
             Accrued Interest
-            ${_isDueToday&&_todayInt>0?`<span style="font-size:.65rem;color:#0d47a1;font-weight:600"> (incl. today's ${p(_todayInt)})</span>`:''}
+            ${_isDueToday&&todayRow.intOwed>0?`<span style="font-size:.65rem;color:#0d47a1;font-weight:600"> (incl. today's ${p(todayRow.intOwed)})</span>`:''}
           </td>
-          <td style="text-align:right;font-weight:600;color:#e65100">
-            ${p(_isDueToday ? Math.round((interest+_todayInt)*100)/100 : interest)}
-          </td>
+          <td style="text-align:right;font-weight:600;color:#e65100">${p(interest)}</td>
         </tr>
         <tr>
-          <td style="color:#b71c1c;padding:2px 0">
-            Late Charges
-            ${!_isDueToday&&penalty>0?`<span style="font-size:.65rem;color:#b71c1c;font-weight:600"> (payment past due)</span>`:''}
-          </td>
+          <td style="color:#b71c1c;padding:2px 0">Late Charges</td>
           <td style="text-align:right;font-weight:600;color:#b71c1c">${p(penalty)}</td>
         </tr>
         <tr style="border-top:1.5px solid #e0c040">
           <td style="font-weight:700;padding-top:5px">Total Amount Due</td>
-          <td style="text-align:right;font-weight:700;font-size:.9rem;color:#b71c1c;padding-top:5px">
-            ${p(_isDueToday
-              ? Math.round((total+_todayInt)*100)/100
-              : total)}
-          </td>
+          <td style="text-align:right;font-weight:700;font-size:.9rem;color:#b71c1c;padding-top:5px">${p(total)}</td>
         </tr>
       </table>
-      ${_isDueToday&&_todayPen>0?`<div style="font-size:.63rem;color:#0d47a1;margin-top:4px">Today's interest included. Late charge of ${p(_todayPen)} applies if paid after today.</div>`:''}
-      ${!_isDueToday&&penalty>0?`<div style="font-size:.63rem;color:#b71c1c;margin-top:4px">Late charges already included in balance above.</div>`:''}
+      ${_isDueToday&&todayRow.intOwed>0&&todayRow.penPending>0?`<div style="font-size:.63rem;color:#0d47a1;margin-top:4px">A late charge of ${p(todayRow.penPending)} applies if today's payment is made after today.</div>`:''}
+      ${_isDueToday&&todayRow.settled?`<div style="font-size:.63rem;color:#155724;margin-top:4px">Today's due is already settled.</div>`:''}
     </div>
   </div>
 
@@ -1934,23 +1989,31 @@ function printSummary(){
   </table>
   <div style="font-size:.64rem;color:#888;margin-bottom:8px">
     <span style="display:inline-block;width:8px;height:8px;background:#fff0f0;border:1px solid #e57373;margin-right:3px;vertical-align:middle"></span>Past Due &nbsp;
+    <span style="display:inline-block;width:8px;height:8px;background:#eef5ff;border:1px solid #6ea8fe;margin-right:3px;vertical-align:middle"></span>Due Today &nbsp;
     <span style="display:inline-block;width:8px;height:8px;background:#fff8e6;border:1px solid #ffa726;margin-right:3px;vertical-align:middle"></span>Partially Paid &nbsp;
     <span style="display:inline-block;width:8px;height:8px;background:#f4fef7;border:1px solid #66bb6a;margin-right:3px;vertical-align:middle"></span>Paid in Full
   </div>
 
-  <!-- NEXT PAYMENT PROJECTION -->
-  ${nextDue ? `<div style="background:#f0f4ff;border:1px solid #c5d3f0;border-radius:6px;padding:8px 12px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center">
+  <!-- NEXT PAYMENT DUE — stays on the current due (settled or not) until its date has passed -->
+  ${nextDue ? (()=>{
+    const done = nextDue.settled;
+    const tag  = nextDue.dueToday ? 'Due today' : 'Upcoming';
+    return `<div style="background:${done?'#f0fbf4':'#f0f4ff'};border:1px solid ${done?'#a5d6a7':'#c5d3f0'};border-radius:6px;padding:8px 12px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center">
     <div>
-      <div style="font-size:.65rem;font-weight:700;color:#1a3a6c;text-transform:uppercase;letter-spacing:.06em">📅 Next Payment Due</div>
-      <div style="font-size:.88rem;font-weight:700;color:#1a3a6c;margin-top:2px">${fmtMonth(nextDue.monthYear||nextDue.Month_Year||'')}</div>
-      <div style="font-size:.72rem;color:#555">Due date: <b>${fmtDate(nextDue.dueDate||nextDue.Due_Date||'')}</b></div>
+      <div style="font-size:.65rem;font-weight:700;color:${done?'#1b5e20':'#1a3a6c'};text-transform:uppercase;letter-spacing:.06em">📅 Next Payment Due · ${tag}</div>
+      <div style="font-size:.88rem;font-weight:700;color:#1a3a6c;margin-top:2px">${fmtMonth(nextDue.monthYear)}</div>
+      <div style="font-size:.72rem;color:#555">Due date: <b>${fmtDate(nextDue.dueDate)}</b></div>
     </div>
     <div style="text-align:right">
-      <div style="font-size:.7rem;color:#555">Principal on record: ${p(nextDue.principal||nextDue.Principal_Snapshot||0)}</div>
-      <div style="font-size:.85rem;font-weight:700;color:#1a3a6c;margin-top:3px">Expected payment: ${p(Number(nextDue.intDue||nextDue.Interest_Due||0))}</div>
-      <div style="font-size:.65rem;color:#e65100">Late charge if unpaid: +${p(Number(nextDue.penMax||nextDue.Penalty_Due||0))}</div>
+      <div style="font-size:.7rem;color:#555">Principal on record: ${p(nextDue.principal)}</div>
+      ${done
+        ? `<div style="font-size:.85rem;font-weight:700;color:#1b5e20;margin-top:3px">✓ ${nextDue.upcoming?'Paid in advance':'Paid'}</div>
+           <div style="font-size:.65rem;color:#2e7d32">Amount due: ${p(0)}</div>`
+        : `<div style="font-size:.85rem;font-weight:700;color:#1a3a6c;margin-top:3px">${nextDue.intPaid>0?'Balance due':'Expected payment'}: ${p(nextDue.intOwed)}</div>
+           ${nextDue.intPaid>0?`<div style="font-size:.65rem;color:#2e7d32">Already paid: ${p(nextDue.intPaid)}</div>`:''}
+           ${nextDue.penPending>0?`<div style="font-size:.65rem;color:#e65100">Late charge if unpaid after due date: +${p(nextDue.penPending)}</div>`:''}`}
     </div>
-  </div>` : ''}
+  </div>`;})() : ''}
 
   <!-- TRANSACTION HISTORY -->
   <div style="font-size:.68rem;font-weight:700;color:#1a3a6c;text-transform:uppercase;letter-spacing:.07em;border-bottom:1.5px solid #1a3a6c;padding-bottom:2px;margin-bottom:4px">Loan & Payment Transactions</div>
