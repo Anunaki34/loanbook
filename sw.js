@@ -1,5 +1,5 @@
-// LoanBook Service Worker v6
-const CACHE = 'loanbook-v6';
+// LoanBook Service Worker v7
+const CACHE = 'loanbook-v7';
 const ASSETS = [
   './',
   './index.html',
